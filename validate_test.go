@@ -347,6 +347,174 @@ func TestNonProtoMessage(t *testing.T) {
 	assert.Equal(t, connect.CodeInternal, connect.CodeOf(err))
 }
 
+func TestValidatorFailure(t *testing.T) {
+	t.Parallel()
+	const ruleText = "cel: broken rule detail"
+	cause := errors.New(ruleText)
+	failing := validate.WithValidator(failingValidator{err: cause})
+	validReq := &userv1.CreateUserRequest{User: &userv1.User{Email: "someone@example.com"}}
+	tests := []struct {
+		name       string
+		opts       []validate.Option
+		wantHidden bool
+	}{
+		{
+			name: "default",
+			opts: []validate.Option{failing},
+		},
+		{
+			name:       "without_validator_error_message",
+			opts:       []validate.Option{failing, validate.WithoutValidatorErrorMessage()},
+			wantHidden: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			check := func(t *testing.T, err error) {
+				t.Helper()
+				var connectErr *connect.Error
+				require.ErrorAs(t, err, &connectErr)
+				assert.Equal(t, connect.CodeInternal, connectErr.Code())
+				assert.Empty(t, connectErr.Details())
+				if test.wantHidden {
+					assert.NotContains(t, connectErr.Message(), ruleText)
+					assert.NotEmpty(t, connectErr.Message())
+				} else {
+					assert.Contains(t, connectErr.Message(), ruleText)
+				}
+			}
+			t.Run("server_unary", func(t *testing.T) {
+				t.Parallel()
+				server := connect.NewServer(validate.NewServerInterceptor(test.opts...))
+				userv1connect.RegisterUserServiceHandler(server, &userService{createUser: createUser})
+				client := userv1connect.NewUserServiceClient(connect.NewClient(connectinprocess.New(server)))
+				_, err := client.CreateUser(t.Context(), validReq)
+				require.Error(t, err)
+				check(t, err)
+			})
+			t.Run("server_streaming", func(t *testing.T) {
+				t.Parallel()
+				server := connect.NewServer(validate.NewServerInterceptor(test.opts...))
+				calculatorv1connect.RegisterCalculatorServiceHandler(server, &calculatorService{cumSum: cumSumSuccess})
+				client := calculatorv1connect.NewCalculatorServiceClient(connect.NewClient(connectinprocess.New(server)))
+				stream, err := client.CumSum(t.Context())
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = stream.Close() })
+				err = stream.Send(&calculatorv1.CumSumRequest{Number: 1})
+				if err == nil || errors.Is(err, io.EOF) {
+					_, err = stream.Receive()
+				}
+				require.Error(t, err)
+				check(t, err)
+			})
+			t.Run("client", func(t *testing.T) {
+				t.Parallel()
+				server := connect.NewServer()
+				userv1connect.RegisterUserServiceHandler(server, &userService{createUser: createUser})
+				client := userv1connect.NewUserServiceClient(
+					connect.NewClient(connectinprocess.New(server), validate.NewClientInterceptor(test.opts...)),
+				)
+				_, err := client.CreateUser(t.Context(), validReq)
+				require.Error(t, err)
+				check(t, err)
+			})
+			t.Run("cause", func(t *testing.T) {
+				t.Parallel()
+				handler := validate.NewServerInterceptor(test.opts...)(
+					func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+						return stream.Receive(validReq)
+					},
+				)
+				err := handler(t.Context(), connect.Spec{}, nopServerStream{})
+				require.ErrorIs(t, err, cause)
+			})
+		})
+	}
+}
+
+func TestWithoutValidatorErrorMessage(t *testing.T) {
+	t.Parallel()
+	t.Run("non_proto_message", func(t *testing.T) {
+		t.Parallel()
+		interceptor := validate.NewServerInterceptor(validate.WithoutValidatorErrorMessage())
+		handler := interceptor(func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			return stream.Receive(&struct{}{})
+		})
+		err := handler(t.Context(), connect.Spec{}, nopServerStream{})
+		require.Error(t, err)
+		var connectErr *connect.Error
+		require.ErrorAs(t, err, &connectErr)
+		assert.Equal(t, connect.CodeInternal, connectErr.Code())
+		assert.NotContains(t, connectErr.Message(), "struct")
+		assert.Error(t, errors.Unwrap(err))
+	})
+	tests := []struct {
+		name     string
+		opts     []validate.Option
+		svc      func(context.Context, *userv1.CreateUserRequest) (*userv1.CreateUserResponse, error)
+		req      *userv1.CreateUserRequest
+		wantCode connect.Code
+		wantPath string
+	}{
+		{
+			name:     "invalid_request",
+			svc:      createUser,
+			req:      &userv1.CreateUserRequest{User: &userv1.User{Email: "nonsense"}},
+			wantCode: connect.CodeInvalidArgument,
+			wantPath: "user.email",
+		},
+		{
+			name:     "invalid_response",
+			opts:     []validate.Option{validate.WithValidateResponses()},
+			svc:      createUserInvalidResponse,
+			req:      &userv1.CreateUserRequest{User: &userv1.User{Email: "someone@example.com"}},
+			wantCode: connect.CodeInternal,
+			wantPath: "user.email",
+		},
+		{
+			name:     "invalid_request_without_details",
+			opts:     []validate.Option{validate.WithoutErrorDetails()},
+			svc:      createUser,
+			req:      &userv1.CreateUserRequest{User: &userv1.User{Email: "nonsense"}},
+			wantCode: connect.CodeInvalidArgument,
+		},
+		{
+			name:     "invalid_response_without_details",
+			opts:     []validate.Option{validate.WithValidateResponses(), validate.WithoutErrorDetails()},
+			svc:      createUserInvalidResponse,
+			req:      &userv1.CreateUserRequest{User: &userv1.User{Email: "someone@example.com"}},
+			wantCode: connect.CodeInternal,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			opts := append([]validate.Option{validate.WithoutValidatorErrorMessage()}, test.opts...)
+			server := connect.NewServer(validate.NewServerInterceptor(opts...))
+			userv1connect.RegisterUserServiceHandler(server, &userService{createUser: test.svc})
+			client := userv1connect.NewUserServiceClient(connect.NewClient(connectinprocess.New(server)))
+			_, err := client.CreateUser(t.Context(), test.req)
+			require.Error(t, err)
+			var connectErr *connect.Error
+			require.ErrorAs(t, err, &connectErr)
+			assert.Equal(t, test.wantCode, connectErr.Code())
+			if test.wantPath == "" {
+				assert.Empty(t, connectErr.Details())
+				return
+			}
+			details := connectErr.Details()
+			require.Len(t, details, 1)
+			detail, err := connectproto.UnmarshalErrorDetail(details[0])
+			require.NoError(t, err)
+			violations, ok := detail.(*validatepb.Violations)
+			require.True(t, ok)
+			require.Len(t, violations.Violations, 1)
+			assert.Equal(t, test.wantPath, protovalidate.FieldPathString(violations.Violations[0].GetField()))
+		})
+	}
+}
+
 // nopServerStream is a [connect.ServerStream] whose Receive is a no-op.
 type nopServerStream struct {
 	connect.ServerStream

@@ -41,6 +41,10 @@ import (
 // errors carry a [detailed representation of the error] as a
 // [connect.ErrorDetail] unless [WithoutErrorDetails] is set.
 //
+// Any other validator failure short-circuits with [connect.CodeInternal],
+// without details. Its message is the error text unless
+// [WithoutValidatorErrorMessage] is set.
+//
 // This interceptor is primarily intended for use on handlers. Client-side use
 // is possible, but discouraged unless the client always has an up-to-date
 // schema.
@@ -110,7 +114,11 @@ func (i *Interceptor) validate(msg any, code connect.Code) error {
 	}
 	protoMsg, ok := msg.(proto.Message)
 	if !ok {
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("expected proto.Message, got %T", msg))
+		err := fmt.Errorf("expected proto.Message, got %T", msg)
+		if i.config.noValidatorErrorMessage {
+			return connect.NewError(connect.CodeInternal, hiddenError{cause: err})
+		}
+		return connect.NewError(connect.CodeInternal, err)
 	}
 	err := i.config.validator.Validate(protoMsg)
 	if err == nil {
@@ -119,6 +127,9 @@ func (i *Interceptor) validate(msg any, code connect.Code) error {
 	var validationErr *protovalidate.ValidationError
 	if !errors.As(err, &validationErr) {
 		// Compilation and runtime errors come from the rules, not the message.
+		if i.config.noValidatorErrorMessage {
+			return connect.NewError(connect.CodeInternal, hiddenError{cause: err})
+		}
 		return connect.NewError(connect.CodeInternal, err)
 	}
 	connectErr := connect.NewError(code, err)
@@ -129,6 +140,17 @@ func (i *Interceptor) validate(msg any, code connect.Code) error {
 	}
 	return connectErr
 }
+
+// hiddenError carries a generic message while keeping the cause reachable
+// through [errors.Unwrap], because connect-go v1 uses the wrapped error's text
+// as the message.
+type hiddenError struct {
+	cause error
+}
+
+func (hiddenError) Error() string { return validatorFailureMessage }
+
+func (e hiddenError) Unwrap() error { return e.cause }
 
 type streamingClientInterceptor struct {
 	connect.StreamingClientConn

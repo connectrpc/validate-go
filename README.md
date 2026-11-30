@@ -118,7 +118,9 @@ If a request fails validation, the interceptor returns an error coded with
 It also adds a [detailed representation of the validation error(s)][violations]
 as an [error detail][connect-error-detail]. If the constraints themselves are
 broken, like a CEL expression that doesn't compile, the interceptor returns
-`connect.CodeInternal` without details.
+`connect.CodeInternal` without details. Its message is the validator's error
+text; to send a generic message instead, use `WithoutValidatorErrorMessage`. The
+original error is kept as the error's cause for server-side logging.
 
 ### How should schemas import protovalidate's options?
 

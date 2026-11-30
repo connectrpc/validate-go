@@ -35,6 +35,7 @@ package validate
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"buf.build/go/protovalidate"
 	"connectrpc.com/connect/v2"
@@ -83,6 +84,25 @@ func WithoutErrorDetails() Option {
 	})
 }
 
+// WithoutValidatorErrorMessage configures the interceptor to hide the text of
+// validator failures from clients. A validator failure is any error from the
+// [protovalidate.Validator] that is not a [protovalidate.ValidationError], such
+// as a rule that fails to compile or a fault while evaluating it, or a message
+// that is not a [proto.Message].
+//
+// By default, these failures return [connect.CodeInternal] with the error text
+// as the message. With this option, they still return [connect.CodeInternal],
+// but with a fixed, generic message. The original error is kept as the cause,
+// so it remains available to server-side logging and error mappers through
+// [errors.Unwrap] and [errors.Is].
+//
+// Invalid messages are unaffected: they keep their code, message, and details.
+func WithoutValidatorErrorMessage() Option {
+	return optionFunc(func(c *config) {
+		c.noValidatorErrorMessage = true
+	})
+}
+
 // NewServerInterceptor returns a [connect.ServerInterceptor] that
 // validates request messages received from the client. When
 // [WithValidateResponses] is set, it also validates response messages sent
@@ -93,6 +113,10 @@ func WithoutErrorDetails() Option {
 // with [connect.CodeInternal]. Both errors carry a [detailed
 // representation of the error] as an error detail unless
 // [WithoutErrorDetails] is set.
+//
+// Any other validator failure short-circuits with [connect.CodeInternal],
+// without details. Its message is the error text unless
+// [WithoutValidatorErrorMessage] is set.
 //
 // [detailed representation of the error]: https://pkg.go.dev/buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate#Violations
 func NewServerInterceptor(opts ...Option) connect.ServerInterceptor {
@@ -118,6 +142,10 @@ func NewServerInterceptor(opts ...Option) connect.ServerInterceptor {
 // representation of the error] as an error detail unless
 // [WithoutErrorDetails] is set.
 //
+// Any other validator failure short-circuits with [connect.CodeInternal],
+// without details. Its message is the error text unless
+// [WithoutValidatorErrorMessage] is set.
+//
 // [detailed representation of the error]: https://pkg.go.dev/buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate#Violations
 func NewClientInterceptor(opts ...Option) connect.ClientInterceptor {
 	cfg := newConfig(opts)
@@ -132,10 +160,15 @@ func NewClientInterceptor(opts ...Option) connect.ClientInterceptor {
 	}
 }
 
+// validatorFailureMessage is sent to clients in place of a validator failure's
+// text when [WithoutValidatorErrorMessage] is set.
+const validatorFailureMessage = "validation could not be completed"
+
 type config struct {
-	validator         protovalidate.Validator
-	validateResponses bool
-	noErrorDetails    bool
+	validator               protovalidate.Validator
+	validateResponses       bool
+	noErrorDetails          bool
+	noValidatorErrorMessage bool
 }
 
 func newConfig(opts []Option) *config {
@@ -166,6 +199,9 @@ func (c *config) validate(msg any, code connect.Code) error {
 	}
 	protoMsg, ok := msg.(proto.Message)
 	if !ok {
+		if c.noValidatorErrorMessage {
+			return c.hiddenError(fmt.Errorf("expected proto.Message, got %T", msg))
+		}
 		return connect.Errorf(connect.CodeInternal, "expected proto.Message, got %T", msg)
 	}
 	err := c.validator.Validate(protoMsg)
@@ -175,6 +211,9 @@ func (c *config) validate(msg any, code connect.Code) error {
 	var validationErr *protovalidate.ValidationError
 	if !errors.As(err, &validationErr) {
 		// Compilation and runtime errors come from the rules, not the message.
+		if c.noValidatorErrorMessage {
+			return c.hiddenError(err)
+		}
 		return connect.Errorf(connect.CodeInternal, "%s", err.Error()).WithCause(err)
 	}
 	connectErr := connect.Errorf(code, "%s", err.Error()).WithCause(err)
@@ -184,6 +223,12 @@ func (c *config) validate(msg any, code connect.Code) error {
 		}
 	}
 	return connectErr
+}
+
+// hiddenError returns an internal error with a generic message that keeps
+// cause for server-side use.
+func (c *config) hiddenError(cause error) error {
+	return connect.Errorf(connect.CodeInternal, "%s", validatorFailureMessage).WithCause(cause)
 }
 
 // serverStream wraps a [connect.ServerStream] to validate request
